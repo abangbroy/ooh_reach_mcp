@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/registry/main/docs/schema/mcp-server-registry.schema.json",
+  "servers": [
+    {
+      "name": "open-reach-mcp",
+      "description": "Open Reach — an MCP server exposing out-of-home (billboard/ad-site) reachability and catchment-scoring tools (isochrone catchments, POI-density scoring, multi-site comparison) over open geospatial data and public urban-analytics methodology.",
+      "repository": {
+        "url": "https://github.com/kasturi/open-reach-mcp",
+        "source": "github"
+      },
+      "version": "0.1.0",
+      "version_detail": {
+        "version": "0.1.0",
+        "release_date": "2026-07-30",
+        "is_latest": true
+      },
+      "packages": [
+        {
+          "registryType": "pypi",
+          "identifier": "open-reach-mcp",
+          "transport": {
+            "type": "stdio",
+            "command": "uvx",
+            "args": ["open-reach-mcp"]
+          }
+        }
+      ],
+      "remotes": [],
+      "tools": [
+        "geocode",
+        "reverse_geocode",
+        "isochrone",
+        "catchment_pois",
+        "site_reach_score",
+        "compare_sites"
+      ]
+    }
+  ]
+}

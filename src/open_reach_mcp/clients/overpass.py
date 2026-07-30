@@ -1,0 +1,177 @@
+"""Async Overpass client (POIs inside an isochrone polygon).
+
+The Overpass QL is constructed SERVER-SIDE from :data:`AMENITY_TAGS`, keyed by
+:class:`AmenityEnum`. Callers only ever pass enum values + a float-validated
+polygon ring — there is no free-text Overpass QL surface to inject.
+"""
+
+from __future__ import annotations
+
+import httpx
+
+from open_reach_mcp.cache import RateLimiter, TTLCacheWrapper, guarded, make_key
+from open_reach_mcp.enums import AmenityEnum
+from open_reach_mcp.models import POI
+
+from . import OverpassError
+
+# Fixed enum -> OSM tag map. Adding a category = edit this map only.
+AMENITY_TAGS: dict[AmenityEnum, list[str]] = {
+    AmenityEnum.cafe: ["amenity=cafe"],
+    AmenityEnum.restaurant: ["amenity=restaurant", "amenity=fast_food"],
+    AmenityEnum.retail: ["shop"],
+    AmenityEnum.transit: [
+        "public_transport=platform",
+        "railway=station",
+        "railway=tram_stop",
+        "highway=bus_stop",
+    ],
+    AmenityEnum.school: ["amenity=school", "amenity=university"],
+    AmenityEnum.attraction: ["tourism=museum", "tourism=attraction", "tourism=artwork"],
+    AmenityEnum.accommodation: [
+        "tourism=hotel",
+        "tourism=hostel",
+        "tourism=apartment",
+        "tourism=guest_house",
+    ],
+    AmenityEnum.bank: ["amenity=bank", "amenity=atm"],
+    AmenityEnum.healthcare: ["amenity=hospital", "amenity=clinic", "amenity=pharmacy"],
+}
+
+_TIMEOUT = 25  # Overpass server-side timeout (seconds)
+
+# Fixed, server-side tags for the junction-density proxy (street-network
+# intersection density). Callers never supply these.
+JUNCTION_TAGS: list[str] = [
+    "highway=traffic_signals",
+    "highway=crossing",
+    "railway=level_crossing",
+]
+
+
+def _tag_to_filter(tag_expr: str) -> str:
+    """Convert ``key`` or ``key=value`` to an Overpass bracket filter."""
+    key, sep, value = tag_expr.partition("=")
+    if sep:
+        return f'["{key}"="{value}"]'
+    return f'["{key}"]'
+
+
+def _poly_string(ring: list[list[float]]) -> str:
+    return " ".join(f"{lon} {lat}" for lon, lat in ring)
+
+
+def _build_query_from_tags(ring: list[list[float]], tag_exprs: list[str]) -> str:
+    poly = _poly_string(ring)
+    clauses: list[str] = []
+    seen: set[str] = set()
+    for tag_expr in tag_exprs:
+        clause = f'  nwr{_tag_to_filter(tag_expr)}(poly:"{poly}");'
+        if clause not in seen:
+            seen.add(clause)
+            clauses.append(clause)
+    body = "\n".join(clauses)
+    return f"[out:json][timeout:{_TIMEOUT}];\n(\n{body}\n);\nout center tags;\n"
+
+
+def _infer_category(tags: dict, categories: list[AmenityEnum]) -> str | None:
+    """First category whose tag set matches the element's OSM tags."""
+    for category in categories:
+        for tag_expr in AMENITY_TAGS.get(category, []):
+            key, sep, value = tag_expr.partition("=")
+            if key in tags and (not sep or tags.get(key) == value):
+                return category.value
+    return None
+
+
+class OverpassClient:
+    """Async Overpass client returning flat POIs inside a polygon ring."""
+
+    def __init__(
+        self,
+        base_url: str,
+        user_agent: str,
+        *,
+        timeout: float = 25.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        cache: TTLCacheWrapper | None = None,
+        rate_limiter: RateLimiter | None = None,
+    ) -> None:
+        self._client = httpx.AsyncClient(
+            base_url=base_url,
+            headers={"User-Agent": user_agent},
+            timeout=timeout,
+            transport=transport,
+        )
+        self._host = httpx.URL(base_url).host
+        self._cache = cache
+        self._rate_limiter = rate_limiter
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def _run_query(self, ring: list[list[float]], tag_exprs: list[str]) -> list[dict]:
+        """POST a server-built QL and return the parsed ``elements`` list."""
+        if not tag_exprs:
+            return []
+
+        async def fetch() -> list[dict]:
+            query = _build_query_from_tags(ring, tag_exprs)
+            try:
+                # Form-encoded `data=` is the universally-compatible Overpass POST form.
+                resp = await self._client.post(
+                    "/api/interpreter",
+                    data={"data": query},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                resp.raise_for_status()
+            except httpx.TimeoutException as exc:
+                raise OverpassError("Overpass timeout while fetching POIs") from exc
+            except httpx.HTTPError as exc:
+                raise OverpassError(f"Overpass request failed: {exc}") from exc
+
+            data = resp.json()
+            if (
+                not isinstance(data, dict)
+                or "elements" not in data
+                or not isinstance(data["elements"], list)
+            ):
+                raise OverpassError("Overpass response missing 'elements'")
+            return data["elements"]
+
+        key = make_key("OverpassClient.run_query", (ring, tag_exprs), {})
+        return await guarded(self._cache, self._rate_limiter, key, self._host, fetch)
+
+    async def junction_count(self, ring: list[list[float]]) -> int:
+        """Count street-network junction/signal nodes inside ``ring`` (density proxy)."""
+        elements = await self._run_query(ring, JUNCTION_TAGS)
+        return len(elements)
+
+    async def pois_in_polygon(
+        self, ring: list[list[float]], categories: list[AmenityEnum]
+    ) -> list[POI]:
+        """Return POIs inside ``ring`` for the given enum-constrained ``categories``."""
+        elements = await self._run_query(
+            ring, [t for c in categories for t in AMENITY_TAGS.get(c, [])]
+        )
+
+        pois: list[POI] = []
+        for el in elements:
+            if not isinstance(el, dict) or "tags" not in el:
+                continue
+            tags = el.get("tags") or {}
+            if "lat" in el and "lon" in el:
+                lat, lon = float(el["lat"]), float(el["lon"])
+            elif (
+                isinstance(el.get("center"), dict)
+                and "lat" in el["center"]
+                and "lon" in el["center"]
+            ):
+                lat, lon = float(el["center"]["lat"]), float(el["center"]["lon"])
+            else:
+                continue
+            category = _infer_category(tags, categories)
+            if category is None:
+                continue
+            pois.append(POI(lat=lat, lon=lon, category=category, name=tags.get("name")))
+        return pois

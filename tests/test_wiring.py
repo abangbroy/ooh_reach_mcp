@@ -1,0 +1,111 @@
+"""Integration tests proving the cache + per-host rate limiter are WIRED into the
+clients (the HIGH finding from the review: guardrails must actually apply).
+"""
+
+from __future__ import annotations
+
+import pytest
+import respx
+
+from open_reach_mcp.cache import RateLimiter, TTLCacheWrapper
+from open_reach_mcp.clients import GeocodeError
+from open_reach_mcp.clients.nominatim import NominatimClient
+from open_reach_mcp.clients.osrm import OSRMClient
+
+NOM = "https://nominatim.example.com"
+OSRM = "https://osrm.example.com"
+
+
+@respx.mock
+async def test_cache_suppresses_repeated_upstream_call() -> None:
+    cache = TTLCacheWrapper(maxsize=16, ttl_seconds=60.0)
+    route = respx.get(f"{NOM}/search").respond(200, json=[{"lat": "3.15", "lon": "101.71"}])
+    client = NominatimClient(NOM, "test", timeout=5.0, cache=cache)
+
+    first = await client.geocode("KLCC")
+    second = await client.geocode("KLCC")
+    await client.aclose()
+
+    assert first == second
+    assert route.call_count == 1  # 2nd call served from cache, no re-hit
+
+
+@respx.mock
+async def test_cache_miss_for_different_args() -> None:
+    cache = TTLCacheWrapper(maxsize=16, ttl_seconds=60.0)
+    route = respx.get(f"{NOM}/search").respond(200, json=[{"lat": "1", "lon": "2"}])
+    client = NominatimClient(NOM, "test", timeout=5.0, cache=cache)
+
+    await client.geocode("KLCC")
+    await client.geocode("Bukit Bintang")
+    await client.aclose()
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_errors_are_not_cached() -> None:
+    cache = TTLCacheWrapper(maxsize=16, ttl_seconds=60.0)
+    route = respx.get(f"{NOM}/search").respond(200, json=[])  # empty -> GeocodeError
+    client = NominatimClient(NOM, "test", timeout=5.0, cache=cache)
+
+    with pytest.raises(GeocodeError):
+        await client.geocode("nowhere")
+    with pytest.raises(GeocodeError):
+        await client.geocode("nowhere")
+    await client.aclose()
+    assert route.call_count == 2  # failure was not cached; both hit upstream
+
+
+@respx.mock
+async def test_rate_limiter_gates_calls() -> None:
+    t = [0.0]
+    slept: list[float] = []
+
+    async def fake_sleep(d: float) -> None:
+        slept.append(d)
+
+    rl = RateLimiter(1.0, clock=lambda: t[0], sleep=fake_sleep)
+    respx.get(f"{NOM}/search").respond(200, json=[{"lat": "1", "lon": "2"}])
+    client = NominatimClient(NOM, "test", timeout=5.0, rate_limiter=rl)
+
+    await client.geocode("KLCC")  # first call: no wait
+    t[0] = 0.3
+    await client.geocode("Bukit Bintang")  # different arg -> cache miss -> must wait
+    await client.aclose()
+    assert slept == [pytest.approx(0.7)]
+
+
+@respx.mock
+async def test_rate_limiter_skipped_on_cache_hit() -> None:
+    t = [0.0]
+    slept: list[float] = []
+
+    async def fake_sleep(d: float) -> None:
+        slept.append(d)
+
+    cache = TTLCacheWrapper(maxsize=16, ttl_seconds=60.0)
+    rl = RateLimiter(1.0, clock=lambda: t[0], sleep=fake_sleep)
+    respx.get(f"{NOM}/search").respond(200, json=[{"lat": "1", "lon": "2"}])
+    client = NominatimClient(NOM, "test", timeout=5.0, cache=cache, rate_limiter=rl)
+
+    await client.geocode("KLCC")
+    t[0] = 0.1
+    await client.geocode("KLCC")  # cache hit -> no network, no rate limiting
+    await client.aclose()
+    assert slept == []
+
+
+@respx.mock
+async def test_osrm_isochrone_cached() -> None:
+    cache = TTLCacheWrapper(maxsize=16, ttl_seconds=60.0)
+    route = respx.route(url__startswith=f"{OSRM}/table/v1").respond(
+        200, json={"durations": [[0.0, 1.0, 1.0, 1.0, 1.0]]}
+    )
+    client = OSRMClient(
+        OSRM, timeout=5.0, bearings=[0.0, 90.0, 180.0, 270.0], radius_levels=(1.0,), cache=cache
+    )
+
+    await client.isochrone(3.15, 101.71, "walk", 10)
+    await client.isochrone(3.15, 101.71, "walk", 10)
+    await client.aclose()
+    assert route.call_count == 1
