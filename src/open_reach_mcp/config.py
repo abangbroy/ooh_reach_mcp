@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     osrm_base_url: str = Field(default="https://router.project-osrm.org")
 
     user_agent: str = Field(
-        default="open-reach-mcp/0.1.0 (https://github.com/kasturi/open-reach-mcp)",
+        default="open-reach-mcp/0.1.0 (https://github.com/abangbroy/ooh_reach_mcp)",
         description="Descriptive User-Agent; Nominatim usage policy requires this.",
     )
 

@@ -1,12 +1,52 @@
 """Pydantic v2 schemas (typed tool I/O contracts).
 
-Coordinate-range and enum-category guardrails live here so every tool inherits
-them automatically via FastMCP's schema generation.
+Coordinate-range, cap, and enum-category guardrails live here so every tool
+inherits them automatically via FastMCP's schema generation.
+
+The ``Annotated`` aliases below are the input guardrails (spec §4). They must be
+used on the tool signatures in ``server.py``, not only on the result models —
+a bound that exists only on a result rejects *after* the upstream call has
+already been spent, which defeats the point.
 """
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from pydantic import BaseModel, ConfigDict, Field
+
+from open_reach_mcp.enums import AmenityEnum
+
+# --- Input bounds (spec §4) -------------------------------------------------
+# Upper bounds stop one tool call from fanning out into unbounded load on the
+# free public upstreams. Nominatim's usage policy attributes that load to our
+# User-Agent, so an unbounded published server spends our reputation, not just
+# our latency budget.
+MAX_MINUTES = 120  # a 2-hour walk catchment already spans ~10 km
+MAX_CATEGORIES = 9  # == len(AmenityEnum); duplicates add no information
+MAX_SITES = 10  # ~3 upstream calls each, serialized at ~1 req/s
+
+Latitude = Annotated[
+    float, Field(ge=-90, le=90, description="Latitude in decimal degrees [-90, 90].")
+]
+Longitude = Annotated[
+    float, Field(ge=-180, le=180, description="Longitude in decimal degrees [-180, 180].")
+]
+Minutes = Annotated[
+    int,
+    Field(
+        ge=1,
+        le=MAX_MINUTES,
+        description=f"Travel-time budget in minutes (1-{MAX_MINUTES}).",
+    ),
+]
+CategoryList = Annotated[
+    list[AmenityEnum],
+    Field(
+        max_length=MAX_CATEGORIES,
+        description=f"POI categories to count (enum-constrained, max {MAX_CATEGORIES}).",
+    ),
+]
 
 
 class GeoPoint(BaseModel):
@@ -14,16 +54,24 @@ class GeoPoint(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    lat: float = Field(..., ge=-90, le=90, description="Latitude in decimal degrees [-90, 90].")
-    lon: float = Field(
-        ..., ge=-180, le=180, description="Longitude in decimal degrees [-180, 180]."
-    )
+    lat: Latitude
+    lon: Longitude
 
 
 class SiteInput(GeoPoint):
     """A candidate site for multi-site comparison."""
 
     name: str | None = Field(default=None, description="Optional human-readable site label.")
+
+
+SiteList = Annotated[
+    list[SiteInput],
+    Field(
+        min_length=1,
+        max_length=MAX_SITES,
+        description=f"Candidate sites to rank (1-{MAX_SITES}).",
+    ),
+]
 
 
 class ScoreWeights(BaseModel):
@@ -58,8 +106,8 @@ class POI(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    lat: float = Field(..., ge=-90, le=90)
-    lon: float = Field(..., ge=-180, le=180)
+    lat: Latitude
+    lon: Longitude
     category: str
     name: str | None = None
 

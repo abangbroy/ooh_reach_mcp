@@ -16,14 +16,18 @@ from open_reach_mcp.clients.nominatim import NominatimClient
 from open_reach_mcp.clients.osrm import OSRMClient
 from open_reach_mcp.clients.overpass import OverpassClient
 from open_reach_mcp.config import Settings, get_settings
-from open_reach_mcp.enums import AmenityEnum, ModeEnum
+from open_reach_mcp.enums import ModeEnum
 from open_reach_mcp.models import (
     CatchmentPOIsResult,
+    CategoryList,
     CompareSitesResult,
     GeoPoint,
     IsochroneResult,
+    Latitude,
+    Longitude,
+    Minutes,
     ScoreWeights,
-    SiteInput,
+    SiteList,
     SiteReachScoreResult,
 )
 from open_reach_mcp.tools import ServerContext
@@ -86,7 +90,7 @@ def build_server(ctx: ServerContext | None = None, *, settings: Settings | None 
         return await T.geocode(ctx, query)
 
     @mcp.tool
-    async def reverse_geocode(lat: float, lon: float) -> str:
+    async def reverse_geocode(lat: Latitude, lon: Longitude) -> str:
         """Reverse geocode a coordinate to a human-readable address.
 
         Units: lat/lon in decimal degrees; returns a display-name string.
@@ -95,22 +99,24 @@ def build_server(ctx: ServerContext | None = None, *, settings: Settings | None 
         return await T.reverse_geocode(ctx, lat, lon)
 
     @mcp.tool
-    async def isochrone(lat: float, lon: float, mode: ModeEnum, minutes: int) -> IsochroneResult:
+    async def isochrone(
+        lat: Latitude, lon: Longitude, mode: ModeEnum, minutes: Minutes
+    ) -> IsochroneResult:
         """Reachable-area polygon within a travel-time budget.
 
-        Units: lat/lon in decimal degrees; ``minutes`` in minutes; polygon ring
-        as ``[lon, lat]`` pairs; ``area_m2`` in square metres.
+        Units: lat/lon in decimal degrees; ``minutes`` in minutes (1-120);
+        polygon ring as ``[lon, lat]`` pairs; ``area_m2`` in square metres.
         Example: isochrone(lat=3.15, lon=101.71, mode="walk", minutes=10)
         """
         return await T.isochrone(ctx, lat, lon, mode.value, minutes)
 
     @mcp.tool
     async def catchment_pois(
-        lat: float,
-        lon: float,
-        minutes: int,
+        lat: Latitude,
+        lon: Longitude,
+        minutes: Minutes,
         mode: ModeEnum,
-        categories: list[AmenityEnum],
+        categories: CategoryList,
     ) -> CatchmentPOIsResult:
         """Points of interest inside a site's catchment, grouped by category.
 
@@ -123,12 +129,12 @@ def build_server(ctx: ServerContext | None = None, *, settings: Settings | None 
 
     @mcp.tool
     async def site_reach_score(
-        lat: float,
-        lon: float,
-        minutes: int,
+        lat: Latitude,
+        lon: Longitude,
+        minutes: Minutes,
         mode: ModeEnum,
         weights: ScoreWeights | None = None,
-        categories: list[AmenityEnum] | None = None,
+        categories: CategoryList | None = None,
     ) -> SiteReachScoreResult:
         """Composite reach score in [0, 1] for a single OOH site.
 
@@ -142,11 +148,11 @@ def build_server(ctx: ServerContext | None = None, *, settings: Settings | None 
 
     @mcp.tool
     async def compare_sites(
-        sites: list[SiteInput],
-        minutes: int,
+        sites: SiteList,
+        minutes: Minutes,
         mode: ModeEnum,
         weights: ScoreWeights | None = None,
-        categories: list[AmenityEnum] | None = None,
+        categories: CategoryList | None = None,
     ) -> CompareSitesResult:
         """Rank candidate sites by reach score (server-side, deterministic).
 
