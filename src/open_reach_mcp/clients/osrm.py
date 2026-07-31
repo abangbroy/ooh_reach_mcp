@@ -23,6 +23,7 @@ import httpx
 from open_reach_mcp.cache import RateLimiter, TTLCacheWrapper, guarded, make_key
 from open_reach_mcp.geo import destination_point, sample_radial_points, spherical_polygon_area
 from open_reach_mcp.models import IsochroneResult
+from open_reach_mcp.retry import DEFAULT_RETRY, RetryPolicy, parse_retry_after
 
 from . import IsochroneError
 
@@ -53,6 +54,7 @@ class OSRMClient:
         radius_levels: tuple[float, ...] = (0.25, 0.5, 0.75, 1.0, 1.2),
         cache: TTLCacheWrapper | None = None,
         rate_limiter: RateLimiter | None = None,
+        retry: RetryPolicy | None = DEFAULT_RETRY,
     ) -> None:
         self._client = httpx.AsyncClient(base_url=base_url, timeout=timeout, transport=transport)
         self._speeds = speeds or dict(DEFAULT_SPEEDS_MPS)
@@ -61,9 +63,14 @@ class OSRMClient:
         self._host = httpx.URL(base_url).host
         self._cache = cache
         self._rate_limiter = rate_limiter
+        self._retry = retry
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    def _guarded(self, key: str, fetch):
+        """Cache + rate-limit (per attempt) + optional retry around ``fetch``."""
+        return guarded(self._cache, self._rate_limiter, key, self._host, fetch, retry=self._retry)
 
     def _profile(self, mode: str) -> str:
         try:
@@ -92,7 +99,15 @@ class OSRMClient:
                 )
                 resp.raise_for_status()
             except httpx.TimeoutException as exc:
-                raise IsochroneError(f"OSRM timeout for isochrone ({lat}, {lon})") from exc
+                raise IsochroneError(
+                    f"OSRM timeout for isochrone ({lat}, {lon})", timeout=True
+                ) from exc
+            except httpx.HTTPStatusError as exc:
+                raise IsochroneError(
+                    f"OSRM request failed for isochrone ({lat}, {lon}): {exc}",
+                    status_code=exc.response.status_code,
+                    retry_after_seconds=parse_retry_after(exc.response.headers),
+                ) from exc
             except httpx.HTTPError as exc:
                 raise IsochroneError(
                     f"OSRM request failed for isochrone ({lat}, {lon}): {exc}"
@@ -120,7 +135,7 @@ class OSRMClient:
             )
 
         key = make_key("OSRMClient.isochrone", (lat, lon, profile, minutes), {})
-        return await guarded(self._cache, self._rate_limiter, key, self._host, fetch)
+        return await self._guarded(key, fetch)
 
     @staticmethod
     def _extract_duration_row(data: object, expected_len: int) -> list[float | None]:

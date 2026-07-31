@@ -29,7 +29,7 @@ def _decode_query(route) -> str:
 
 @pytest.fixture
 async def client():
-    c = OverpassClient(base_url=BASE, user_agent="test-suite/1.0", timeout=5.0)
+    c = OverpassClient(base_url=BASE, user_agent="test-suite/1.0", timeout=5.0, retry=None)
     yield c
     await c.aclose()
 
@@ -133,6 +133,13 @@ async def test_pois_timeout_raises(client: OverpassClient) -> None:
 
 
 @respx.mock
+async def test_pois_connection_error_raises(client: OverpassClient) -> None:
+    respx.post(f"{BASE}/api/interpreter").mock(side_effect=httpx.ConnectError("refused"))
+    with pytest.raises(OverpassError, match="request failed"):
+        await client.pois_in_polygon(RING, [AmenityEnum.cafe])
+
+
+@respx.mock
 async def test_pois_malformed_payload_raises(client: OverpassClient) -> None:
     respx.post(f"{BASE}/api/interpreter").respond(200, json={"nope": True})
     with pytest.raises(OverpassError, match="elements"):
@@ -169,6 +176,9 @@ async def test_query_built_from_enum_not_free_text(client: OverpassClient) -> No
     # QL derived from the cafe enum (amenity=cafe), with no caller-supplied raw tag text.
     assert '"amenity"="cafe"' in ql
     assert "(poly:" in ql
+    # Overpass poly expects lat-then-lon; RING[0]=[101.70, 3.14] (lon,lat) -> "3.14 101.7 ...".
+    # (Live regression: lon-first order made Overpass return HTTP 400.)
+    assert '(poly:"3.14 101.7' in ql
     # Polygon coordinates are float-validated ring points, never caller QL.
     assert "101.7" in ql and "3.14" in ql
 

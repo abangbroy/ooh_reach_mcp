@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-
-class UpstreamError(RuntimeError):
-    """Base class for upstream HTTP/parse failures."""
+from open_reach_mcp.retry import TRANSIENT_STATUS, UpstreamError  # noqa: F401 (re-export)
 
 
 class GeocodeError(UpstreamError):
@@ -23,6 +21,7 @@ from .nominatim import NominatimClient  # noqa: E402  (re-export after error def
 
 __all__ = [
     "UpstreamError",
+    "TRANSIENT_STATUS",
     "GeocodeError",
     "IsochroneError",
     "OverpassError",

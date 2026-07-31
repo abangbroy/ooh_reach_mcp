@@ -12,6 +12,7 @@ import httpx
 from open_reach_mcp.cache import RateLimiter, TTLCacheWrapper, guarded, make_key
 from open_reach_mcp.enums import AmenityEnum
 from open_reach_mcp.models import POI
+from open_reach_mcp.retry import DEFAULT_RETRY, RetryPolicy, parse_retry_after
 
 from . import OverpassError
 
@@ -58,7 +59,9 @@ def _tag_to_filter(tag_expr: str) -> str:
 
 
 def _poly_string(ring: list[list[float]]) -> str:
-    return " ".join(f"{lon} {lat}" for lon, lat in ring)
+    # Overpass `(poly:...)` expects latitude-then-longitude order. The isochrone
+    # ring is stored GeoJSON-style as [lon, lat], so emit lat first.
+    return " ".join(f"{lat} {lon}" for lon, lat in ring)
 
 
 def _build_query_from_tags(ring: list[list[float]], tag_exprs: list[str]) -> str:
@@ -96,6 +99,7 @@ class OverpassClient:
         transport: httpx.AsyncBaseTransport | None = None,
         cache: TTLCacheWrapper | None = None,
         rate_limiter: RateLimiter | None = None,
+        retry: RetryPolicy | None = DEFAULT_RETRY,
     ) -> None:
         self._client = httpx.AsyncClient(
             base_url=base_url,
@@ -106,9 +110,14 @@ class OverpassClient:
         self._host = httpx.URL(base_url).host
         self._cache = cache
         self._rate_limiter = rate_limiter
+        self._retry = retry
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    def _guarded(self, key: str, fetch):
+        """Cache + rate-limit (per attempt) + optional retry around ``fetch``."""
+        return guarded(self._cache, self._rate_limiter, key, self._host, fetch, retry=self._retry)
 
     async def _run_query(self, ring: list[list[float]], tag_exprs: list[str]) -> list[dict]:
         """POST a server-built QL and return the parsed ``elements`` list."""
@@ -126,7 +135,13 @@ class OverpassClient:
                 )
                 resp.raise_for_status()
             except httpx.TimeoutException as exc:
-                raise OverpassError("Overpass timeout while fetching POIs") from exc
+                raise OverpassError("Overpass timeout while fetching POIs", timeout=True) from exc
+            except httpx.HTTPStatusError as exc:
+                raise OverpassError(
+                    f"Overpass request failed: {exc}",
+                    status_code=exc.response.status_code,
+                    retry_after_seconds=parse_retry_after(exc.response.headers),
+                ) from exc
             except httpx.HTTPError as exc:
                 raise OverpassError(f"Overpass request failed: {exc}") from exc
 
@@ -140,7 +155,7 @@ class OverpassClient:
             return data["elements"]
 
         key = make_key("OverpassClient.run_query", (ring, tag_exprs), {})
-        return await guarded(self._cache, self._rate_limiter, key, self._host, fetch)
+        return await self._guarded(key, fetch)
 
     async def junction_count(self, ring: list[list[float]]) -> int:
         """Count street-network junction/signal nodes inside ``ring`` (density proxy)."""

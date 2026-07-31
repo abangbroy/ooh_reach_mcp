@@ -282,3 +282,52 @@ async def test_compare_sites_empty_raises() -> None:
     ctx = ServerContext(nominatim=_StubNominatim(), osrm=_StubOSRM(), overpass=_StubOverpass({}))
     with pytest.raises(ValueError):
         await T.compare_sites(ctx, [], minutes=10, mode="walk")
+
+
+async def test_compare_sites_partial_when_one_site_fails() -> None:
+    # Only Bukit Bintang is in the data map; KLCC's lookup raises KeyError -> warning.
+    data = {3.15: (50, {"cafe": 10, "retail": 10})}
+    ctx = ServerContext(nominatim=_StubNominatim(), osrm=_StubOSRM(), overpass=_StubOverpass(data))
+    result = await T.compare_sites(
+        ctx,
+        [
+            SiteInput(name="Bukit Bintang", lat=3.15, lon=101.71),
+            SiteInput(name="KLCC", lat=3.17, lon=101.71),
+        ],
+        minutes=10,
+        mode="walk",
+    )
+    assert len(result.sites) == 1
+    assert result.sites[0].name == "Bukit Bintang"
+    assert result.sites[0].rank == 1
+    assert len(result.warnings) == 1
+    assert "KLCC" in result.warnings[0]
+
+
+async def test_compare_sites_all_fail_returns_empty_with_warnings() -> None:
+    ctx = ServerContext(nominatim=_StubNominatim(), osrm=_StubOSRM(), overpass=_StubOverpass({}))
+    result = await T.compare_sites(
+        ctx,
+        [
+            SiteInput(name="A", lat=3.15, lon=101.71),
+            SiteInput(name="B", lat=3.17, lon=101.71),
+        ],
+        minutes=10,
+        mode="walk",
+    )
+    assert result.sites == []
+    assert len(result.warnings) == 2
+    assert "A" in result.warnings[0] and "B" in result.warnings[1]
+
+
+async def test_compare_sites_demo_warnings_empty_on_success() -> None:
+    data = {3.15: (50, {"cafe": 10, "retail": 10}), 3.17: (20, {"cafe": 5, "retail": 5})}
+    ctx = ServerContext(nominatim=_StubNominatim(), osrm=_StubOSRM(), overpass=_StubOverpass(data))
+    result = await T.compare_sites(
+        ctx,
+        [SiteInput(name="A", lat=3.15, lon=101.71), SiteInput(name="B", lat=3.17, lon=101.71)],
+        minutes=10,
+        mode="walk",
+    )
+    assert result.warnings == []
+    assert len(result.sites) == 2

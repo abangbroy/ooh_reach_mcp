@@ -163,3 +163,7 @@ class CompareSitesResult(BaseModel):
     mode: str
     minutes: int = Field(..., ge=0)
     sites: list[RankedSite]
+    warnings: list[str] = Field(
+        default_factory=list,
+        description="Per-site failures (after retries) that were excluded from ranking.",
+    )

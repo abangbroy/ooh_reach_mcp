@@ -14,8 +14,7 @@ from dataclasses import dataclass
 from open_reach_mcp.clients.nominatim import NominatimClient
 from open_reach_mcp.clients.osrm import OSRMClient
 from open_reach_mcp.clients.overpass import OverpassClient
-from open_reach_mcp.comparison import SiteScore
-from open_reach_mcp.comparison import compare_sites as compare_sites_impl
+from open_reach_mcp.comparison import SiteScore, rank_sites
 from open_reach_mcp.enums import AmenityEnum
 from open_reach_mcp.geo import haversine_m
 from open_reach_mcp.models import (
@@ -130,16 +129,31 @@ async def compare_sites(
     if not sites:
         raise ValueError("compare_sites requires at least one site.")
 
-    async def _score_one(site: SiteInput) -> SiteScore:
-        result = await site_reach_score(ctx, site.lat, site.lon, minutes, mode, weights, categories)
-        return SiteScore(
-            name=site.name,
-            lat=site.lat,
-            lon=site.lon,
-            score_breakdown=ScoreBreakdown(result.score, result.breakdown),
+    async def _score_one(site: SiteInput) -> tuple[SiteScore | None, str | None]:
+        # Catch per-site failures so one flaky upstream degrades the batch
+        # gracefully instead of aborting it. Returns (score, None) or (None, warning).
+        try:
+            result = await site_reach_score(
+                ctx, site.lat, site.lon, minutes, mode, weights, categories
+            )
+        except Exception as exc:  # noqa: BLE001 - intentional graceful degradation
+            label = site.name or f"({site.lat},{site.lon})"
+            return None, f"{label}: {type(exc).__name__}: {exc}"
+        return (
+            SiteScore(
+                name=site.name,
+                lat=site.lat,
+                lon=site.lon,
+                score_breakdown=ScoreBreakdown(result.score, result.breakdown),
+            ),
+            None,
         )
 
-    # Sites are independent — score them concurrently. The shared per-host rate
-    # limiter still serializes calls to the same upstream host.
-    scored = list(await asyncio.gather(*[_score_one(s) for s in sites]))
-    return compare_sites_impl(scored, mode=mode, minutes=minutes)
+    # Sites are independent — score concurrently. The shared per-host rate limiter
+    # still serializes calls to the same upstream host.
+    pairs = await asyncio.gather(*[_score_one(s) for s in sites])
+    scored = [sc for sc, _warning in pairs if sc is not None]
+    warnings = [w for _sc, w in pairs if w is not None]
+
+    ranked = rank_sites(scored) if scored else []
+    return CompareSitesResult(mode=mode, minutes=minutes, sites=ranked, warnings=warnings)

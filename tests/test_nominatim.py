@@ -16,7 +16,7 @@ BASE = "https://nominatim.example.com"
 
 @pytest.fixture
 async def client():
-    c = NominatimClient(base_url=BASE, user_agent="test-suite/1.0", timeout=5.0)
+    c = NominatimClient(base_url=BASE, user_agent="test-suite/1.0", timeout=5.0, retry=None)
     yield c
     await c.aclose()
 
@@ -66,6 +66,13 @@ async def test_geocode_timeout_raises(client: NominatimClient) -> None:
 
 
 @respx.mock
+async def test_geocode_connection_error_raises(client: NominatimClient) -> None:
+    respx.get(f"{BASE}/search").mock(side_effect=httpx.ConnectError("refused"))
+    with pytest.raises(GeocodeError, match="request failed"):
+        await client.geocode("KLCC")
+
+
+@respx.mock
 async def test_reverse_geocode_happy_path(client: NominatimClient) -> None:
     route = respx.get(f"{BASE}/reverse").respond(
         200, json={"display_name": "Bukit Bintang, Kuala Lumpur, Malaysia"}
@@ -102,4 +109,11 @@ async def test_reverse_geocode_non_200_raises(client: NominatimClient) -> None:
 async def test_reverse_geocode_timeout_raises(client: NominatimClient) -> None:
     respx.get(f"{BASE}/reverse").mock(side_effect=httpx.TimeoutException("slow"))
     with pytest.raises(GeocodeError, match="timeout"):
+        await client.reverse_geocode(3.15, 101.71)
+
+
+@respx.mock
+async def test_reverse_geocode_connection_error_raises(client: NominatimClient) -> None:
+    respx.get(f"{BASE}/reverse").mock(side_effect=httpx.ConnectError("refused"))
+    with pytest.raises(GeocodeError, match="request failed"):
         await client.reverse_geocode(3.15, 101.71)

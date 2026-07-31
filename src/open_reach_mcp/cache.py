@@ -16,6 +16,8 @@ from typing import Any
 
 from cachetools import TTLCache
 
+from open_reach_mcp.retry import RetryPolicy, with_retry
+
 
 def _canonical(obj: Any) -> Any:
     """Recursively rebuild containers so dict key order is canonical.
@@ -160,20 +162,26 @@ async def guarded(
     rate_limiter: RateLimiter | None,
     key: str,
     host: str | None,
-    coro_factory: Callable[[], Awaitable[Any]],
+    fetch: Callable[[], Awaitable[Any]],
+    retry: RetryPolicy | None = None,
 ) -> Any:
-    """Run a coroutine behind an optional cache + per-host rate limiter.
+    """Cache + per-host rate limiting + optional retry around a single ``fetch``.
 
-    Cache hits short-circuit before any rate limiting (no network). On a miss the
-    rate limiter (if any) gates the call before it reaches the network. Used to
-    wire shared cache/limiter instances into client instance methods.
+    The rate limiter is applied **per attempt**, inside the retry loop — so a
+    transient failure that triggers a retry still respects the upstream min
+    spacing (e.g. Nominatim <=1 req/s). Cache hits short-circuit before any
+    acquire or network call. ``fetch`` is one attempt; ``retry`` wraps it.
     """
 
-    async def compute() -> Any:
+    async def attempt() -> Any:
         if rate_limiter is not None and host is not None:
             await rate_limiter.acquire(host)
-        return await coro_factory()
+        return await fetch()
+
+    factory: Callable[[], Awaitable[Any]] = (
+        attempt if retry is None else (lambda: with_retry(attempt, retry))
+    )
 
     if cache is not None:
-        return await cache.get_or_compute(key, compute)
-    return await compute()
+        return await cache.get_or_compute(key, factory)
+    return await factory()

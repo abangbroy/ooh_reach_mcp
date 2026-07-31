@@ -24,6 +24,7 @@ def _client() -> OSRMClient:
         timeout=5.0,
         bearings=[0.0, 90.0, 180.0, 270.0],
         radius_levels=(1.0,),
+        retry=None,
     )
 
 
@@ -114,6 +115,17 @@ async def test_isochrone_timeout_raises() -> None:
     )
     client = _client()
     with pytest.raises(IsochroneError, match="timeout"):
+        await client.isochrone(3.15, 101.71, mode="walk", minutes=5)
+    await client.aclose()
+
+
+@respx.mock
+async def test_isochrone_connection_error_raises() -> None:
+    respx.route(method="GET", url__startswith=f"{BASE}/table/v1").mock(
+        side_effect=httpx.ConnectError("refused")
+    )
+    client = _client()
+    with pytest.raises(IsochroneError, match="request failed"):
         await client.isochrone(3.15, 101.71, mode="walk", minutes=5)
     await client.aclose()
 
